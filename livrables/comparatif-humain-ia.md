@@ -143,3 +143,82 @@ Il renomme les champs Sysmon de la règle vers le schéma ECS d'Elastic : `Image
 **Que retirerions-nous ?** Rien : les 8 techniques de l'annexe sont toutes justifiées par le texte. T1204.002 recouvre en partie T1566.001, mais ATT&CK distingue l'envoi de la pièce jointe et son ouverture par l'utilisateur.
 
 **Par rapport à l'annexe** : rappel 8/8 = 100 %, précision 8/13 = 62 %. La précision est pénalisée par des ajouts pourtant justifiés : l'annexe de référence est elle-même incomplète.
+
+## B1. Génération des règles IA
+
+Ollama mutualisé indisponible → plan B : copie depuis `data/llm-precalcule/tp3/` dans `out/ia/`.
+
+Règles obtenues : `out/ia/silex7-loaderx-ia.yar`, `out/ia/silex7-powershell-ia.yml`, `out/ia/attack-ia.json`.
+
+## B2. Test des règles IA
+
+### Règle YARA — `out/ia/silex7-loaderx-ia.yar`
+
+- `yara -r ... data/samples/` → `loaderx-sample.bin` : **TP = 1/1**
+- `yara -r ... data/corpus-sain/` → aucun résultat : **FP = 0**
+- `yara -rs` sur l'échantillon : **2 chaînes sur 4** matchent (`$s1: LoaderX`, `$s3: Mozilla/5.0`)
+
+Pas de correction : la règle compile et passe les tests.
+
+Problèmes relevés :
+- `$s2 = "Global\\LdrX-7f3a"` : mutex absent du binaire, le LLM ne l'a pas extrait du rapport (le vrai est `Global\SilexMutex_7A2F`).
+- `$s3 = "Mozilla/5.0"` : trop générique, présent dans n'importe quel outil HTTP ; sur un vrai parc produirait des FP.
+- La détection repose sur `LoaderX + Mozilla/5.0` avec `2 of them` : combinaison peu distinctive.
+
+![Tests YARA IA : 1 match sur samples, 0 sur corpus-sain, 2 chaînes sur 4 matchées](captures/tp3-b2-yara-ia-tests.png)
+
+### Règle Sigma — `out/ia/silex7-powershell-ia.yml`
+
+`sigma-test.py ... powershell-encode.jsonl data/logs/benin/` → **TP = 1, FP = 0, FN = 0 — VERDICT : acceptable**
+
+Pas de correction nécessaire.
+
+Problèmes relevés :
+- `-enc` en `contains` attrape aussi `-encoding`, `-encryptedpassword` : risque de FP en production.
+- Pas de filtre sur `-w hidden` pourtant présent dans le rapport.
+
+![sigma-test.py IA : verdict acceptable](captures/tp3-b2-sigma-ia-test.png)
+
+## B3. Mapping ATT&CK IA vs référence (`out/ia/attack-ia.json`)
+
+| Technique | Annexe éditeur | Humain | IA |
+|---|---|---|---|
+| T1566.001 | oui | ✅ | ✅ |
+| T1204.002 | oui | ✅ | ✅ |
+| T1059.001 | oui | ✅ | ✅ |
+| T1047 | oui | ✅ | ✅ |
+| T1021.001 | oui | ✅ | ✅ |
+| T1567.002 | oui | ✅ | ✅ |
+| T1490 | oui | ✅ | ✅ |
+| T1486 | oui | ✅ | ✅ |
+| T1105 | non | ✅ | ❌ |
+| T1027 | non | ✅ | ❌ |
+| T1547.001 | non | ✅ | ❌ |
+| T1003.001 | non | ✅ | ✅ (inféré) |
+| T1071.001 | non | ✅ | ✅ (inféré) |
+
+IA : rappel 8/8 = **100 %**, précision 8/10 = **80 %**. Humain : rappel 8/8 = **100 %**, précision 8/13 = **62 %**.
+
+La précision de l'IA semble meilleure, mais elle a manqué T1105, T1027 et T1547.001, tous décrits explicitement dans le rapport. L'IA s'est limitée aux techniques ransomware classiques sans lire finement le texte.
+
+## B4. Comparatif humain / IA
+
+| Critère | Humain | LLM |
+|---|---|---|
+| YARA : compile sans correction | oui | oui |
+| YARA : TP sur `samples/` | 1/1 | 1/1 |
+| YARA : FP sur `corpus-sain/` | 0 | 0 |
+| YARA : chaînes issues du rapport | 6/6 | 2/4 (mutex inventé, `Mozilla/5.0` générique) |
+| YARA : position pyramide de la douleur | intermédiaire | bas/intermédiaire |
+| Sigma : TP / FP / FN | 1 / 0 / 0 | 1 / 0 / 0 |
+| Sigma : risque FP en production | faible (T1490 rare) | moyen (`-enc` trop large) |
+| Sigma : qualité métadonnées | complètes | incomplètes |
+| ATT&CK : rappel (réf. annexe) | 8/8 = 100 % | 8/8 = 100 % |
+| ATT&CK : précision (réf. annexe) | 8/13 = 62 % | 8/10 = 80 % |
+| ATT&CK : techniques manquées | 0 | 3 (T1105, T1027, T1547.001) |
+
+Le LLM produit un premier brouillon utilisable en quelques secondes. Les règles compilent et passent les tests de base. Mais il hallucine des artefacts (mutex inventé), retient des chaînes trop génériques (`Mozilla/5.0`), et lit le rapport de façon superficielle (3 techniques manquées). L'humain prend plus de temps mais ancre chaque chaîne dans le rapport source et couvre la chaîne d'attaque plus complètement.
+
+Dans un CERT, le LLM est acceptable comme point de départ à condition qu'un analyste vérifie chaque chaîne YARA dans le rapport, teste sur un corpus sain, et revalide le mapping ATT&CK ligne par ligne. Il ne doit pas être déployé directement.
+
+**Boucle de validation proposée** : un nœud n8n `Execute Command` lance `yara` et `sigma-test.py` juste après la génération. Si FP = 0, FN = 0 et TP > 0, l'attribut MISP est créé automatiquement ; sinon la règle est mise en attente pour relecture humaine.
