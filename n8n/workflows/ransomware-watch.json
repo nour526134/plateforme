@@ -1,0 +1,397 @@
+{
+  "name": "ransomware-watch",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 6
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -736,
+        -16
+      ],
+      "id": "05315d6b-605c-452a-9d96-5cc4688d6102",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs');\n\nconst texte = fs.readFileSync('/data/ransomware/recentvictims.json', 'utf8');\nconst victimes = JSON.parse(texte);\n\n// n8n attend une liste d'items de la forme { json: {...} } :\n// une victime = un item\nreturn victimes.map(v => ({ json: v }));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -464,
+        0
+      ],
+      "id": "0bbc4a16-e1b2-4acb-870c-7a900ef6e4c6",
+      "name": "lire les victimes"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Filtre : une victime est retenue si\n//   (activity = WATCH_SECTOR ET country = WATCH_COUNTRY) OU nom dans data/membres.txt\n// Toutes les comparaisons sont insensibles à la casse.\nconst fs = require('fs');\n\n// 1. Paramètres de surveillance, lus dans les variables d'environnement (.env)\nconst secteur = ($env.WATCH_SECTOR || '').trim().toLowerCase();\nconst pays    = ($env.WATCH_COUNTRY || '').trim().toLowerCase();\n\n// 2. Liste des membres : une ligne = un membre (nom ou domaine)\nconst membres = fs.readFileSync('/data/membres.txt', 'utf8')\n  .split('\\n')                         // découpe en lignes\n  .map(l => l.trim().toLowerCase())    // retire les espaces, passe en minuscules\n  .filter(l => l.length > 0);          // ignore les lignes vides\n\n// 3. On examine chaque victime\nconst retenues = [];\nfor (const item of $input.all()) {\n  const v = item.json;\n\n  const nom         = (v.victim   || '').trim().toLowerCase();\n  const estMembre   = membres.includes(nom);\n  const estSecteurPays =\n        (v.activity || '').trim().toLowerCase() === secteur &&\n        (v.country  || '').trim().toLowerCase() === pays;\n\n  if (estMembre || estSecteurPays) {\n    retenues.push({\n      json: {\n        ...v,                       // on garde tous les champs d'origine\n        membre: estMembre,          // servira à décider de la notification (⑦)\n        raison: estMembre ? 'membre' : 'secteur et pays surveillés',\n      },\n    });\n  }\n}\n\nreturn retenues;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -208,
+        16
+      ],
+      "id": "ccd16993-f2db-4179-a8e6-de60f5fbd077",
+      "name": "filtre"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Construit la requête Ollama pour UNE victime\nconst fs = require('fs');\nconst gabarit = fs.readFileSync('/prompts/ransomware-resume.md', 'utf8');\n\nconst v = $json;\n// Donnée source donnée au LLM (on n'envoie que les champs utiles)\nconst source = {\n  victim: v.victim, group: v.group, country: v.country,\n  activity: v.activity, discovered: v.discovered,\n  post_url: v.post_url, raison: v.raison,\n};\nconst prompt = gabarit.replace('{{SOURCE}}', JSON.stringify(source, null, 2));\n\nreturn {\n  json: {\n    ...v,\n    ollama_body: {\n      model: $env.OLLAMA_MODEL,\n      prompt: prompt,\n      stream: false,               // une seule réponse complète, pas mot par mot\n      format: 'json',              // force Ollama à répondre en JSON\n      options: { temperature: 0 }, // réponses les plus stables possible\n    },\n  },\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        48,
+        16
+      ],
+      "id": "fa241bac-d946-4588-969a-c4ca5c00060f",
+      "name": "ollama_prompt"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_URL }}/api/generate",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.OLLAMA_AUTH || '' }}"
+            },
+            {
+              "name": "ngrok-skip-browser-warning",
+              "value": "1"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.ollama_body) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        256,
+        32
+      ],
+      "id": "f7a64f85-71e5-465e-a567-d195816537ee",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Contrôle de la réponse du LLM.\n// - on CORRIGE ce qui se calcule par une règle (priorité, justification) et on le note\n// - on REJETTE ce qui ne se vérifie pas (noms, JSON, résumé vide)\nconst fs = require('fs');\nconst sources = $('ollama_prompt').all();\nconst sortie = [];\n\n$input.all().forEach((item, i) => {\n  const src = sources[i].json;\n  const motifs = [];        // erreurs bloquantes → rejet\n  const corrections = [];   // erreurs corrigées → la victime passe quand même\n\n  let ia = null;\n  try { ia = JSON.parse(item.json.response); }\n  catch (e) { motifs.push('réponse du LLM non JSON'); }\n\n  let priorite = null, justification = null;\n\n  if (ia) {\n    // Bloquant : noms recopiés littéralement depuis la source (exigence de l'énoncé)\n    if (ia.victime !== src.victim)\n      motifs.push(`victime \"${ia.victime}\" absente de la source (attendu \"${src.victim}\")`);\n    if (ia.groupe !== src.group)\n      motifs.push(`groupe \"${ia.groupe}\" absent de la source (attendu \"${src.group}\")`);\n    // Bloquant : résumé présent\n    if (!ia.resume || ia.resume.trim() === '')\n      motifs.push('résumé vide');\n\n    // Corrigeable : priorité calculée par la règle\n    const attendue = src.membre ? 'haute' : 'moyenne';\n    priorite = ia.priorite;\n    justification = ia.justification;\n    if (ia.priorite !== attendue) {\n      corrections.push(`priorité \"${ia.priorite}\" corrigée en \"${attendue}\" (membre = ${src.membre})`);\n      priorite = attendue;\n      justification = src.membre\n        ? 'Victime membre de la communauté (règle automatique).'\n        : 'Victime non membre, dans le secteur et le pays surveillés (règle automatique).';\n    }\n  }\n\n  const { ollama_body, ...victime } = src;\n  const resultat = {\n    ...victime,\n    ia_resume: ia?.resume ?? null,\n    ia_priorite: priorite,\n    ia_justification: justification,\n    ia_priorite_brute: ia?.priorite ?? null,   // ce que le LLM avait vraiment répondu\n    corrections: corrections,\n    motifs: motifs,\n  };\n\n  const date = new Date().toISOString();\n  if (motifs.length > 0) {\n    // ❌ rejet : noté, et la victime n'entre pas dans MISP\n    fs.appendFileSync('/out/ransomware-rejets.jsonl', JSON.stringify({ date, ...resultat }) + '\\n');\n  } else {\n    // ✅ la victime passe ; si on a corrigé quelque chose, on le note\n    if (corrections.length > 0)\n      fs.appendFileSync('/out/ransomware-corrections.jsonl', JSON.stringify({ date, ...resultat }) + '\\n');\n    sortie.push({ json: resultat });\n  }\n});\n\nreturn sortie;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        496,
+        48
+      ],
+      "id": "2794b072-b5b5-4027-9bd8-874495cc8afb",
+      "name": "validation"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const v = $json;\n\n// Groupe ransomware.live → nom du cluster dans la galaxie MISP \"Ransomware\"\nconst galaxie = { akira: 'Akira', lockbit3: 'LockBit', ransomhub: 'ransomhub', qilin: 'Qilin', play: 'play' };\nconst nomCluster = galaxie[v.group] || v.group;\n\n// Secteur ransomware.live → valeur de la liste MISP (template victim, case \"sectors\")\nconst secteurs = { manufacturing: 'manufacturing', logistics: 'transportation', healthcare: 'healthcare', education: 'education' };\nconst secteurMisp = secteurs[(v.activity || '').toLowerCase()] || (v.activity || '').toLowerCase();\n\n// Priorité → niveau de menace MISP (1 = élevé, 2 = moyen, 3 = faible)\nconst niveau = { haute: 1, moyenne: 2, basse: 3 }[v.ia_priorite] || 2;\n\nconst evenement = {\n  info: `Ransomware — ${v.victim} revendiquée par ${v.group}`,\n  date: (v.discovered || '').slice(0, 10),\n  threat_level_id: niveau,\n  analysis: 0,\n  distribution: 0,\n  Tag: [\n    { name: 'tlp:amber' },\n    { name: 'workflow:ia-non-verifie' },\n    { name: `misp-galaxy:ransomware=\"${nomCluster}\"` },\n  ],\n  Object: [{\n    name: 'victim',\n    template_uuid: 'a8806e40-39ad-435f-be02-ac2a13d6fc7d',   // formulaire \"victim\" de notre MISP\n    template_version: '10',\n    'meta-category': 'misc',\n    description: 'Victime publiée sur un site de fuite',\n    distribution: 5,                                          // 5 = même diffusion que l'événement\n    Attribute: [\n      { object_relation: 'name',           type: 'target-org',      value: v.victim },\n      { object_relation: 'sectors',        type: 'text',            value: secteurMisp },\n      { object_relation: 'regions',        type: 'target-location', value: v.country },\n      { object_relation: 'classification', type: 'text',            value: 'organization' },\n      { object_relation: 'reference',      type: 'text',            value: v.post_url },\n    ],\n  }],\n  Attribute: [\n    { type: 'link', category: 'External analysis', value: v.post_url, to_ids: false,\n      comment: 'Annonce sur le site de fuite (via ransomware.live)' },\n    { type: 'text', category: 'Other', value: v.ia_resume, to_ids: false,\n      comment: `Résumé LLM — priorité proposée : ${v.ia_priorite} — ${v.ia_justification}` },\n  ],\n};\n\nreturn { json: { ...v, misp_body: { Event: evenement } } };"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        752,
+        64
+      ],
+      "id": "7bd58c98-56d9-4978-bd22-4fc2500873ac",
+      "name": "preparer MISP"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MISP_URL }}/events/add",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MISP_API_KEY }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "=json",
+        "bodyParameters": {
+          "parameters": [
+            {}
+          ]
+        },
+        "jsonBody": "={{ JSON.stringify($json.misp_body) }}",
+        "options": {
+          "allowUnauthorizedCerts": false
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        976,
+        48
+      ],
+      "id": "3a9ea67a-071b-4906-b0c0-8ad672c55f62",
+      "name": "MISP events/add"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "b4b74dc8-a873-47f9-9a41-78f807a7bb89",
+              "leftValue": "={{ $('preparer MISP').item.json.membre }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        768,
+        432
+      ],
+      "id": "d3198eeb-929b-436a-a532-022a174549dc",
+      "name": "Membre touche ?"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Prépare le mail d'alerte pour une victime MEMBRE\nconst v = $('preparer MISP').item.json;     // la victime\nconst idMisp = $json.Event?.id ?? '?';      // l'événement que MISP vient de créer\n\nconst sujet = `[ALERTE MEMBRE] ${v.victim} revendiquée par ${v.group}`;\nconst texte =\n`Un membre de la communauté apparaît sur le site de fuite du groupe ${v.group}.\n\nVictime   : ${v.victim}\nGroupe    : ${v.group}\nPays      : ${v.country}\nSecteur   : ${v.activity}\nDécouvert : ${v.discovered}\nPriorité  : ${v.ia_priorite}\nAnnonce   : ${v.post_url}\nMISP      : événement #${idMisp}\n\nRésumé (généré par IA, non vérifié) :\n${v.ia_resume}\n\n-- ransomware-watch (TLP:AMBER, diffusion restreinte)`;\n\nreturn { json: {\n  de: 'ransomware-watch@cert-groupe7.local',\n  a: 'analystes@cert-groupe7.local',\n  sujet,\n  texte,\n  victim: v.victim,\n  id_misp: idMisp,\n} };"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1008,
+        256
+      ],
+      "id": "cb2700f2-7266-482c-9552-ce9d36ea5a93",
+      "name": "Construire le mail"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1408,
+        272
+      ],
+      "id": "9119683e-5a25-4c8b-b393-4e10348361be",
+      "name": "Sticky Note",
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.de }}",
+        "toEmail": "={{ $json.de }}\n",
+        "subject": "={{ $json.sujet }}",
+        "emailFormat": "text",
+        "text": "={{ $json.texte }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        992,
+        560
+      ],
+      "id": "8b540e6f-5df9-41ac-a965-d0912d8a11b8",
+      "name": "Send email",
+      "webhookId": "4ad0db38-a745-4005-8f8e-b42ecf71814a",
+      "credentials": {
+        "smtp": {
+          "id": "pWWNUZzvdlj1aE9s",
+          "name": "SMTP account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Trace de chaque notification, avec son statut d'envoi\nconst fs = require('fs');\nconst mail = $('Construire le mail').item.json;\nconst statut = $json.error\n  ? `non envoyé (pas de serveur SMTP dans le TP) : ${$json.error.message ?? $json.error}`\n  : 'envoyé';\n\nconst ligne = { date: new Date().toISOString(), a: mail.a, sujet: mail.sujet, id_misp: mail.id_misp, statut };\nfs.appendFileSync('/out/notifications.jsonl', JSON.stringify(ligne) + '\\n');\nreturn { json: ligne };"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1264,
+        512
+      ],
+      "id": "a78f7244-3a32-4213-a97c-1dce07b5ab4c",
+      "name": "Journal notifications"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "lire les victimes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "lire les victimes": {
+      "main": [
+        [
+          {
+            "node": "filtre",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "filtre": {
+      "main": [
+        [
+          {
+            "node": "ollama_prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ollama_prompt": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request": {
+      "main": [
+        [
+          {
+            "node": "validation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "validation": {
+      "main": [
+        [
+          {
+            "node": "preparer MISP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "preparer MISP": {
+      "main": [
+        [
+          {
+            "node": "MISP events/add",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "MISP events/add": {
+      "main": [
+        [
+          {
+            "node": "Membre touche ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Membre touche ?": {
+      "main": [
+        [
+          {
+            "node": "Construire le mail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Construire le mail": {
+      "main": [
+        [
+          {
+            "node": "Send email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send email": {
+      "main": [
+        [
+          {
+            "node": "Journal notifications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1980a6f1-e4fa-47f8-8d8e-80f579302851",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "61d4f55bb25fe759aba739b187e961f45234efe7036e0fac9c27c24b69e54055"
+  },
+  "id": "810Tbw92aQYUxTwX",
+  "tags": []
+}
